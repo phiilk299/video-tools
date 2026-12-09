@@ -472,7 +472,7 @@ if(typeof module!=="undefined")module.exports=Core;
 var $=function(id){return document.getElementById(id);};
 var v=$("v"),cv=$("gl"),scrub=$("scrub");
 var clips=[],ghosts=[],cur=null,seq=[],inF=null,outF=null,convert=true,dl=null,nextId=1;
-var VERSION="2026-12-09 23:36",SW_FILE="sw.js";
+var VERSION="2026-12-09 23:43",SW_FILE="sw.js";
 var store={get:function(k,d){try{var x=localStorage.getItem("cortes."+k);return x==null?d:x;}catch(e){return d;}},set:function(k,x){try{localStorage.setItem("cortes."+k,x);}catch(e){}}};
 
 /* ---------- cor (WebGL) ---------- */
@@ -608,7 +608,7 @@ function cacheNote(){
   var ready=clips.filter(function(c){return c.thumbs&&c.thumbs.done;}).length,t=cur&&cur.thumbs;
   var pct=t?Math.round(100*t.pos/Math.max(1,t.order.length)):0;
   el.hidden=false;
-  var eng=cur&&cur.fast?" · leitura direta ativa":"";
+  var fs=cur&&cur.fast,eng=fs?" · leitura direta ativa"+(fs.gap?" ("+Math.round(1000/fs.gap)+" imagens/s, "+Math.round(fs.ms)+" ms cada)":""):(cur&&cur.fast===null?" · leitura direta indisponível":"");
   el.textContent=ready>=clips.length?"Pré-visualização rápida pronta em "+(clips.length===1?"1 clip":"todos os "+clips.length+" clips"):"A preparar a pré-visualização rápida: este clip "+pct+"% · "+ready+" de "+clips.length+" clips prontos";
   el.textContent+=eng;
 }
@@ -619,7 +619,7 @@ async function pump(){
       var c=nextTarget();
       if(c!==last){if(last&&last.thumbs){last.thumbs.busy=false;compact(last);}last=c;}
       if(!c)break;
-      if(document.hidden||(dragging&&!thumbHold)||!v.paused||busy){await sleep(150);continue;}
+      if(document.hidden||dragging||performance.now()-dragEndT<1500||!v.paused||busy){await sleep(150);continue;}
       if(v2.getAttribute("data-id")!==String(c.id)){
         v2.setAttribute("data-id",String(c.id));v2.src=c.url;v2.load();await once(v2,"loadedmetadata",8000);
         if(!v2.videoWidth){if(!c.thumbs)mkThumbs(c,16,9,1);c.thumbs.done=true;v2.removeAttribute("data-id");continue;}
@@ -643,6 +643,7 @@ async function pump(){
   pumping=false;cacheNote();
 }
 /* ---------- leitura direta: descodificar só o fotograma pedido, sem reposicionar o leitor ---------- */
+var FASTN=3,noteT=0,dragEndT=0;
 var fastOK=("VideoDecoder" in window)&&("EncodedVideoChunk" in window);
 function fastSetup(c){
   if(!fastOK||!c||c.fast!==undefined||!c.file||!c.info.samples||!c.info.codec)return;
@@ -652,39 +653,59 @@ function fastSetup(c){
   if(c.info.desc)cfg.description=c.info.desc;
   try{
     VideoDecoder.isConfigSupported(cfg).then(function(r){
-      if(r&&r.supported&&c.fast===null){c.fast={cfg:cfg,dec:null,busy:false,want:null,shown:0,fail:0};cacheNote();}
+      if(r&&r.supported&&c.fast===null){c.fast={cfg:cfg,pool:[],want:null,shown:0,fail:0,seq:0,painted:0,t0:{},ms:0,gap:0,last:0,lastF:-1};cacheNote();}
     }).catch(function(){});
   }catch(e){}
 }
-function fastDecoder(c){
-  var st=c.fast;if(st.dec&&st.dec.state==="configured")return st.dec;
-  st.dec=new VideoDecoder({
+function fastWorker(c){
+  var st=c.fast,w={dec:null,busy:false,res:null,n:0};
+  w.dec=new VideoDecoder({
     output:function(fr){
-      try{if(cur===c&&dragging){cv.hidden=false;paint(fr,convert);st.shown++;}}catch(e){}
+      try{
+        if(cur===c&&dragging&&fr.timestamp>st.painted){
+          st.painted=fr.timestamp;cv.hidden=false;paint(fr,convert);st.shown++;
+          var d=performance.now()-(st.t0[fr.timestamp]||performance.now());st.ms=st.ms?st.ms*0.7+d*0.3:d;
+          var n=performance.now();if(n-noteT>500){noteT=n;cacheNote();}if(st.last){var g=n-st.last;if(g<1000)st.gap=st.gap?st.gap*0.7+g*0.3:g;}st.last=n;
+        }
+      }catch(e){}
+      delete st.t0[fr.timestamp];
       try{fr.close();}catch(e){}
+      if(w.res){var r=w.res;w.res=null;r();}
     },
-    error:function(){st.fail++;st.dec=null;}
+    error:function(){st.fail++;w.dead=true;if(w.res){var r=w.res;w.res=null;r();}}
   });
-  st.dec.configure(st.cfg);return st.dec;
+  w.dec.configure(st.cfg);return w;
 }
-async function fastShow(c,f){
-  var st=c.fast;if(!st||st.fail>3)return;
-  if(st.busy){st.want=f;return;}
-  st.busy=true;
+async function fastRun(c,w,f){
+  var st=c.fast;w.busy=true;
   try{
-    while(f!=null){
-      st.want=null;
-      var s=c.info.samples,i=Math.min(s.size.length-1,Math.max(0,f));
-      var buf=await c.file.slice(s.off[i],s.off[i]+s.size[i]).arrayBuffer();
-      var dec=fastDecoder(c);
-      dec.decode(new EncodedVideoChunk({type:"key",timestamp:Math.round(i*1e6/fpsOf(c)),data:buf}));
-      await dec.flush();
-      f=st.want;
-    }
-  }catch(e){st.fail++;try{if(st.dec)st.dec.close();}catch(e2){}st.dec=null;}
-  st.busy=false;
+    var s=c.info.samples,i=Math.min(s.size.length-1,Math.max(0,f)),n=++st.seq;
+    st.t0[n]=performance.now();
+    var buf=await c.file.slice(s.off[i],s.off[i]+s.size[i]).arrayBuffer();
+    var got=new Promise(function(r){w.res=r;});
+    w.dec.decode(new EncodedVideoChunk({type:"key",timestamp:n,data:buf}));
+    var tm=setTimeout(function(){if(w.res&&!w.dead){try{w.dec.flush().catch(function(){});}catch(e){}}},st.needFlush?0:70);
+    await got;clearTimeout(tm);
+  }catch(e){st.fail++;w.dead=true;}
+  w.busy=false;
+  if(w.dead){try{w.dec.close();}catch(e){}st.pool.splice(st.pool.indexOf(w),1);}
+  fastKick(c);
 }
-function fastClose(c){if(c&&c.fast&&c.fast.dec){try{c.fast.dec.close();}catch(e){}c.fast.dec=null;}}
+function fastKick(c){
+  var st=c.fast;if(!st||st.fail>3||st.want==null)return;
+  var w=null;
+  for(var i=0;i<st.pool.length;i++)if(!st.pool[i].busy){w=st.pool[i];break;}
+  if(!w&&st.pool.length<FASTN){try{w=fastWorker(c);st.pool.push(w);}catch(e){st.fail++;return;}}
+  if(!w)return;
+  var f=st.want;st.want=null;fastRun(c,w,f);
+}
+function fastShow(c,f){
+  var st=c.fast;if(!st||st.fail>3||f===st.lastF)return;
+  st.lastF=f;st.want=f;fastKick(c);
+}
+function fastClose(c){
+  if(c&&c.fast){c.fast.pool.forEach(function(w){try{w.dec.close();}catch(e){}});c.fast.pool=[];c.fast.want=null;c.fast.lastF=-1;}
+}
 function showThumb(f){
   var t=cur&&cur.thumbs;if(!t||!t.cv||!glOk)return false;
   var k0=Math.round(f*(t.n-1)/Math.max(1,t.total-1)),lim=Math.max(2,Math.round(t.n/16));
@@ -794,7 +815,7 @@ function dragTo(e){
 wrap.addEventListener("touchstart",function(e){if(scrub.disabled)return;e.preventDefault();dragging=true;v.pause();dragTo(e);},{passive:false});
 wrap.addEventListener("touchmove",function(e){if(!dragging)return;e.preventDefault();dragTo(e);},{passive:false});
 ["touchend","touchcancel"].forEach(function(n){wrap.addEventListener(n,function(){
-  clearTimeout(dragTimer);var f=dragF;dragging=false;dragF=null;
+  clearTimeout(dragTimer);var f=dragF;dragging=false;dragEndT=performance.now();cacheNote();dragF=null;
   if(thumbHold){thumbHold=false;if(f!=null)seekFrame(f);}
   ui();
 });});
