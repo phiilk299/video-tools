@@ -87,6 +87,7 @@ header h1{font-size:19px;font-weight:600;margin:0}
   <div id="clips"></div>
   <button id="cnext" aria-label="Clip seguinte">&#8250;</button>
 </div>
+<p id="cache" class="hint" role="status" hidden></p>
 
 <style>
 #tc{font-size:26px;font-weight:500;letter-spacing:.01em}
@@ -443,7 +444,7 @@ if(typeof module!=="undefined")module.exports=Core;
 var $=function(id){return document.getElementById(id);};
 var v=$("v"),cv=$("gl"),scrub=$("scrub");
 var clips=[],ghosts=[],cur=null,seq=[],inF=null,outF=null,convert=true,dl=null,nextId=1;
-var VERSION="2026-12-09 23:14",SW_FILE="sw.js";
+var VERSION="2026-12-09 23:26",SW_FILE="sw.js";
 var store={get:function(k,d){try{var x=localStorage.getItem("cortes."+k);return x==null?d:x;}catch(e){return d;}},set:function(k,x){try{localStorage.setItem("cortes."+k,x);}catch(e){}}};
 
 /* ---------- cor (WebGL) ---------- */
@@ -518,7 +519,7 @@ function afterSeek(){
 v.addEventListener("seeked",function(){
   var dt=performance.now()-seekT0;
   if(dt<5000){samp.push(dt);if(samp.length>5)samp.shift();
-    if(!slow&&samp.length>=3&&samp.reduce(function(a,b){return a+b;},0)/samp.length>110){slow=true;if(cur)startThumbs(cur);}}
+    if(!slow&&samp.length>=3&&samp.reduce(function(a,b){return a+b;},0)/samp.length>110){slow=true;pump();}}
   if(want!=null&&v.requestVideoFrameCallback){
     var done=false,go=function(){if(done)return;done=true;afterSeek();};
     v.requestVideoFrameCallback(go);setTimeout(go,220);
@@ -541,41 +542,78 @@ function loop(){draw();ui();if(v.requestVideoFrameCallback)v.requestVideoFrameCa
 v.addEventListener("play",function(){targetF=null;thumbHold=false;cv.hidden=!convert;if(!v.requestVideoFrameCallback)requestAnimationFrame(loop);ui();});
 v.addEventListener("pause",ui);
 
-/* ---------- miniaturas para percorrer depressa ---------- */
+/* ---------- pré-visualização rápida: miniaturas geradas em segundo plano ---------- */
 function once(el,ev,ms){return new Promise(function(res){var d=false,f=function(){if(d)return;d=true;el.removeEventListener(ev,f);res();};el.addEventListener(ev,f);setTimeout(f,ms);});}
 function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}
 function frameReady(el){return new Promise(function(res){var d=false,f=function(){if(d)return;d=true;res();};if(el.requestVideoFrameCallback)el.requestVideoFrameCallback(f);setTimeout(f,90);});}
-function startThumbs(c){
-  if(!c||!c.url||!glOk||c!==cur)return;
-  if(!c.thumbs){
-    var w=v.videoWidth||c.info.width||16,hh=v.videoHeight||c.info.height||9,tot=total(c),n=Math.min(240,tot),tw,th;
-    if(w>=hh){tw=256;th=Math.max(2,Math.round(256*hh/w));}else{th=256;tw=Math.max(2,Math.round(256*w/hh));}
-    var cvs=document.createElement("canvas");cvs.width=16*tw;cvs.height=Math.ceil(n/16)*th;
-    var order=[],seen=new Uint8Array(n),step=1;while(step<n)step*=2;
-    for(;step>=1;step=Math.floor(step/2)){for(var k=0;k<n;k+=step){if(!seen[k]){seen[k]=1;order.push(k);}}if(step===1)break;}
-    c.thumbs={cv:cvs,tw:tw,th:th,n:n,total:tot,order:order,pos:0,have:new Uint8Array(n),done:false};
-    thumbClips.push(c);if(thumbClips.length>4){var old=thumbClips.shift();if(old!==c)old.thumbs=null;}
-  }
-  if(!c.thumbs.done)runThumbs(c);
+var pumping=false,TW=224,TMAX=384;
+function mkThumbs(c,w,hh,tot){
+  var n=Math.max(1,Math.min(TMAX,tot)),tw,th;
+  if(w>=hh){tw=TW;th=Math.max(2,Math.round(TW*hh/w));}else{th=TW;tw=Math.max(2,Math.round(TW*w/hh));}
+  var order=[],seen=new Uint8Array(n),step=1;while(step<n)step*=2;
+  for(;;){for(var k=0;k<n;k+=step){if(!seen[k]){seen[k]=1;order.push(k);}}if(step<=1)break;step=Math.floor(step/2);}
+  c.thumbs={cv:null,blob:null,tw:tw,th:th,n:n,total:tot,order:order,pos:0,have:new Uint8Array(n),done:false,busy:false};
+  thumbClips.push(c);if(thumbClips.length>40){var old=thumbClips.shift();if(old!==c&&old!==cur)old.thumbs=null;}
 }
-async function runThumbs(c){
-  var job=++thumbJob,t=c.thumbs,ctx=t.cv.getContext("2d"),fps=fpsOf(c);
+async function hydrate(c){
+  var t=c.thumbs;if(!t||t.cv)return;
+  var cvs=document.createElement("canvas");cvs.width=16*t.tw;cvs.height=Math.ceil(t.n/16)*t.th;
+  if(t.blob){
+    try{var bmp=await createImageBitmap(t.blob);cvs.getContext("2d").drawImage(bmp,0,0);if(bmp.close)bmp.close();}
+    catch(e){t.have.fill(0);t.pos=0;t.done=false;}
+  }
+  if(c.thumbs===t&&!t.cv)t.cv=cvs;
+}
+function compact(c){
+  var t=c&&c.thumbs;if(!t||!t.cv||c===cur||t.busy)return;
+  try{t.cv.toBlob(function(bl){if(bl&&c.thumbs===t&&c!==cur&&!t.busy){t.blob=bl;t.cv=null;}},"image/jpeg",0.6);}catch(e){}
+}
+function nextTarget(){
+  if(!slow||!glOk)return null;
+  if(cur&&cur.url&&!(cur.thumbs&&cur.thumbs.done))return cur;
+  var i=Math.max(0,clips.indexOf(cur));
+  for(var d=1;d<=clips.length;d++){var c=clips[(i+d)%clips.length];if(c&&c.url&&!(c.thumbs&&c.thumbs.done))return c;}
+  return null;
+}
+function cacheNote(){
+  var el=$("cache");if(!slow||!clips.length){el.hidden=true;return;}
+  var ready=clips.filter(function(c){return c.thumbs&&c.thumbs.done;}).length,t=cur&&cur.thumbs;
+  var pct=t?Math.round(100*t.pos/Math.max(1,t.order.length)):0;
+  el.hidden=false;
+  el.textContent=ready>=clips.length?"Pré-visualização rápida pronta em "+(clips.length===1?"1 clip":"todos os "+clips.length+" clips"):"A preparar a pré-visualização rápida: este clip "+pct+"% · "+ready+" de "+clips.length+" clips prontos";
+}
+async function pump(){
+  if(pumping)return;pumping=true;var last=null;
   try{
-    if(v2.getAttribute("data-id")!==String(c.id)){v2.setAttribute("data-id",String(c.id));v2.src=c.url;v2.load();await once(v2,"loadedmetadata",8000);}
-    while(t.pos<t.order.length){
-      if(job!==thumbJob||c.thumbs!==t)return;
-      if((dragging&&!thumbHold)||!v.paused||busy){await sleep(120);continue;}
+    for(;;){
+      var c=nextTarget();
+      if(c!==last){if(last&&last.thumbs){last.thumbs.busy=false;compact(last);}last=c;}
+      if(!c)break;
+      if(document.hidden||(dragging&&!thumbHold)||!v.paused||busy){await sleep(150);continue;}
+      if(v2.getAttribute("data-id")!==String(c.id)){
+        v2.setAttribute("data-id",String(c.id));v2.src=c.url;v2.load();await once(v2,"loadedmetadata",8000);
+        if(!v2.videoWidth){if(!c.thumbs)mkThumbs(c,16,9,1);c.thumbs.done=true;v2.removeAttribute("data-id");continue;}
+      }
+      var fps=fpsOf(c);
+      if(!c.thumbs)mkThumbs(c,v2.videoWidth,v2.videoHeight,c.info.frames||Math.max(1,Math.round((v2.duration||0)*fps)));
+      var t=c.thumbs;t.busy=true;
+      if(!t.cv)await hydrate(c);
+      if(c.thumbs!==t||!t.cv)continue;
+      if(t.pos>=t.order.length){t.done=true;cacheNote();continue;}
       var k=t.order[t.pos],fr=t.n<=1?0:Math.round(k*(t.total-1)/(t.n-1));
       v2.currentTime=(fr+0.3)/fps;
       await once(v2,"seeked",6000);await frameReady(v2);
-      if(job!==thumbJob||c.thumbs!==t)return;
-      ctx.drawImage(v2,(k%16)*t.tw,Math.floor(k/16)*t.th,t.tw,t.th);t.have[k]=1;t.pos++;
+      if(c.thumbs!==t||!t.cv||v2.getAttribute("data-id")!==String(c.id))continue;
+      try{t.cv.getContext("2d").drawImage(v2,(k%16)*t.tw,Math.floor(k/16)*t.th,t.tw,t.th);t.have[k]=1;}catch(e){}
+      t.pos++;if(t.pos>=t.order.length)t.done=true;
+      if(t.pos%8===0||t.done)cacheNote();
     }
-    t.done=true;
   }catch(e){}
+  if(last&&last.thumbs){last.thumbs.busy=false;compact(last);}
+  pumping=false;cacheNote();
 }
 function showThumb(f){
-  var t=cur&&cur.thumbs;if(!t||!glOk)return false;
+  var t=cur&&cur.thumbs;if(!t||!t.cv||!glOk)return false;
   var k0=Math.round(f*(t.n-1)/Math.max(1,t.total-1)),lim=Math.max(2,Math.round(t.n/16));
   for(var d=0;d<=lim;d++){
     var c2=[k0-d,k0+d];
@@ -590,7 +628,12 @@ function showThumb(f){
   }
   return false;
 }
-window.cortesEstado=function(){var t=cur&&cur.thumbs;return{lento:slow,miniaturas:t?Array.prototype.reduce.call(t.have,function(a,b){return a+b;},0):0,total:t?t.n:0};};
+window.cortesEstado=function(){
+  var t=cur&&cur.thumbs;
+  return{lento:slow,miniaturas:t?Array.prototype.reduce.call(t.have,function(x,y){return x+y;},0):0,total:t?t.n:0,
+    prontos:clips.filter(function(c){return c.thumbs&&c.thumbs.done;}).length,clips:clips.length,
+    compactados:clips.filter(function(c){return c.thumbs&&c.thumbs.blob&&!c.thumbs.cv;}).length,atualComImagem:!!(t&&t.cv)};
+};
 
 /* ---------- clips ---------- */
 function describe(c){
@@ -615,7 +658,7 @@ var pendingFrame=0,SIZES=[["P",130],["M",180],["G",260],["XG",380]],sizeI=Math.m
 function fit(){var w=v.videoWidth||16,h=v.videoHeight||9,bw=$("stage").clientWidth||340;$("stage").style.height=Math.round(Math.min(SIZES[sizeI][1],bw*h/w))+"px";$("sz").textContent="Tamanho "+SIZES[sizeI][0];}
 window.addEventListener("resize",fit);
 function setClip(c,frame){
-  v.pause();cur=c;inF=outF=null;pendingFrame=frame||0;note("");busy=false;want=null;targetF=null;dragF=null;thumbHold=false;clearTimeout(dragTimer);thumbJob++;
+  v.pause();var prevClip=cur;cur=c;if(prevClip&&prevClip!==c)compact(prevClip);if(c.thumbs&&!c.thumbs.cv)hydrate(c);inF=outF=null;pendingFrame=frame||0;note("");busy=false;want=null;targetF=null;dragF=null;thumbHold=false;clearTimeout(dragTimer);thumbJob++;
   $("empty").hidden=true;$("cTog").hidden=false;$("sz").hidden=false;$("meta").textContent=(clips.indexOf(c)+1)+" de "+clips.length+" · "+describe(c);$("fpsRow").hidden=!!c.info.fps;
   if(c.info.primaries){var pr=c.info.primaries.toLowerCase();$("gamut").value=pr.indexOf("cine")>=0?"cine":(pr.indexOf("s-gamut3")>=0?"sg3":$("gamut").value);}
   if(c.info.gamma&&c.info.gamma.toLowerCase().indexOf("s-log3")<0)setConvert(false);
@@ -630,7 +673,7 @@ v.addEventListener("loadedmetadata",function(){
   scrub.max=total(cur)-1;
   ["scrub","prev","play","next","bin","bout"].forEach(function(id){$(id).disabled=false;});
   seekFrame(pendingFrame);if(v.requestVideoFrameCallback)v.requestVideoFrameCallback(loop);
-  if(slow)startThumbs(cur);
+  if(slow)pump();
 });
 v.addEventListener("loadeddata",function(){draw();ui();});
 v.addEventListener("error",function(){
@@ -652,7 +695,7 @@ $("file").addEventListener("change",async function(ev){
   }
   clips.sort(function(a,b){return a.name<b.name?-1:a.name>b.name?1:0;});
   if(first)setClip(first,0);
-  renderSeq();
+  renderSeq();cacheNote();if(slow)pump();
 });
 
 /* ---------- comandos ---------- */
