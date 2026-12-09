@@ -1,5 +1,5 @@
 // Guarda a ferramenta no aparelho para abrir sem rede.
-const CACHE = "cortes-slog-20261209-223959";
+const CACHE = "cortes-slog-20261209-224451";
 const FILES = ["./", "index.html", "manifest.webmanifest", "icon-180.png", "icon-512.png"];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
