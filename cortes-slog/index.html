@@ -273,6 +273,26 @@ function hevcInfo(dv,b){
   if(b.start+18<b.end){o.chroma=dv.getUint8(b.start+16)&3;o.depth=(dv.getUint8(b.start+17)&7)+8;}
   return o;
 }
+function hex2(x){return(x<16?"0":"")+x.toString(16).toUpperCase();}
+function dec2(x){return(x<10?"0":"")+x;}
+/* Só para clips em que cada fotograma é independente (intraframe): onde está e quanto ocupa cada um. */
+function sampleTable(dv,stbl,info){
+  var stsz=child(dv,stbl,"stsz"),stsc=child(dv,stbl,"stsc"),stco=child(dv,stbl,"stco"),co64=child(dv,stbl,"co64");
+  info.intra=!child(dv,stbl,"stss")&&!child(dv,stbl,"ctts");
+  if(!info.intra||!stsz||!stsc||!(stco||co64))return;
+  var uni=dv.getUint32(stsz.start+4),cnt=dv.getUint32(stsz.start+8);if(!cnt||cnt>400000)return;
+  var size=new Uint32Array(cnt),off=new Float64Array(cnt),i;
+  for(i=0;i<cnt;i++)size[i]=uni||dv.getUint32(stsz.start+12+i*4);
+  var nc=dv.getUint32((stco||co64).start+4),ne=dv.getUint32(stsc.start+4),si=0,e=0;
+  if(!ne)return;
+  for(var c=0;c<nc&&si<cnt;c++){
+    while(e+1<ne&&dv.getUint32(stsc.start+8+(e+1)*12)<=c+1)e++;
+    var per=dv.getUint32(stsc.start+12+e*12);
+    var o=stco?dv.getUint32(stco.start+8+c*4):Number(dv.getBigUint64(co64.start+8+c*8));
+    for(var j=0;j<per&&si<cnt;j++){off[si]=o;o+=size[si];si++;}
+  }
+  if(si===cnt)info.samples={off:off,size:size};
+}
 function sonyMeta(text,info){
   var g=/CaptureGammaEquation"\s+value="([^"]+)"/.exec(text);if(g)info.gamma=g[1];
   var c=/CaptureColorPrimaries"\s+value="([^"]+)"/.exec(text);if(c)info.primaries=c[1];
@@ -312,12 +332,20 @@ async function readInfo(file){
       info.width=dv.getUint16(e+32);info.height=dv.getUint16(e+34);
       var esz=dv.getUint32(e),sub=kids(dv,e+86,Math.min(e+esz,stsd.end));
       for(var s=0;s<sub.length;s++){
-        if(sub[s].type==="avcC")info.video=avcInfo(dv,sub[s]);
+        if(sub[s].type==="avcC"){
+          info.video=avcInfo(dv,sub[s]);
+          info.codec="avc1."+hex2(dv.getUint8(sub[s].start+1))+hex2(dv.getUint8(sub[s].start+2))+hex2(dv.getUint8(sub[s].start+3));
+          info.desc=new Uint8Array(dv.buffer.slice(sub[s].start,sub[s].end));
+        }
         if(sub[s].type==="hvcC")info.video=hevcInfo(dv,sub[s]);
+        if(sub[s].type==="vpcC"&&sub[s].end-sub[s].start>=7){
+          info.codec="vp09."+dec2(dv.getUint8(sub[s].start+4))+"."+dec2(dv.getUint8(sub[s].start+5))+"."+dec2(dv.getUint8(sub[s].start+6)>>4);
+        }
       }
       var n=dv.getUint32(stts.start+4),tot=0,d0=0;
       for(var k=0;k<n;k++){var c=dv.getUint32(stts.start+8+k*8),dl=dv.getUint32(stts.start+12+k*8);if(k===0)d0=dl;tot+=c;}
       if(d0>0&&ts>0){var g=gcd(ts,d0);info.fpsNum=ts/g;info.fpsDen=d0/g;info.fps=ts/d0;info.frames=tot;}
+      try{sampleTable(dv,stbl,info);}catch(err){info.samples=null;}
     }
     if(h==="tmcd"&&stsd){
       var t=stsd.start+8,stco=child(dv,stbl,"stco"),co64=child(dv,stbl,"co64");
@@ -444,7 +472,7 @@ if(typeof module!=="undefined")module.exports=Core;
 var $=function(id){return document.getElementById(id);};
 var v=$("v"),cv=$("gl"),scrub=$("scrub");
 var clips=[],ghosts=[],cur=null,seq=[],inF=null,outF=null,convert=true,dl=null,nextId=1;
-var VERSION="2026-12-09 23:26",SW_FILE="sw.js";
+var VERSION="2026-12-09 23:36",SW_FILE="sw.js";
 var store={get:function(k,d){try{var x=localStorage.getItem("cortes."+k);return x==null?d:x;}catch(e){return d;}},set:function(k,x){try{localStorage.setItem("cortes."+k,x);}catch(e){}}};
 
 /* ---------- cor (WebGL) ---------- */
@@ -519,7 +547,7 @@ function afterSeek(){
 v.addEventListener("seeked",function(){
   var dt=performance.now()-seekT0;
   if(dt<5000){samp.push(dt);if(samp.length>5)samp.shift();
-    if(!slow&&samp.length>=3&&samp.reduce(function(a,b){return a+b;},0)/samp.length>110){slow=true;pump();}}
+    if(!slow&&samp.length>=3&&samp.reduce(function(a,b){return a+b;},0)/samp.length>110){slow=true;pump();if(cur)fastSetup(cur);}}
   if(want!=null&&v.requestVideoFrameCallback){
     var done=false,go=function(){if(done)return;done=true;afterSeek();};
     v.requestVideoFrameCallback(go);setTimeout(go,220);
@@ -580,7 +608,9 @@ function cacheNote(){
   var ready=clips.filter(function(c){return c.thumbs&&c.thumbs.done;}).length,t=cur&&cur.thumbs;
   var pct=t?Math.round(100*t.pos/Math.max(1,t.order.length)):0;
   el.hidden=false;
+  var eng=cur&&cur.fast?" · leitura direta ativa":"";
   el.textContent=ready>=clips.length?"Pré-visualização rápida pronta em "+(clips.length===1?"1 clip":"todos os "+clips.length+" clips"):"A preparar a pré-visualização rápida: este clip "+pct+"% · "+ready+" de "+clips.length+" clips prontos";
+  el.textContent+=eng;
 }
 async function pump(){
   if(pumping)return;pumping=true;var last=null;
@@ -612,6 +642,49 @@ async function pump(){
   if(last&&last.thumbs){last.thumbs.busy=false;compact(last);}
   pumping=false;cacheNote();
 }
+/* ---------- leitura direta: descodificar só o fotograma pedido, sem reposicionar o leitor ---------- */
+var fastOK=("VideoDecoder" in window)&&("EncodedVideoChunk" in window);
+function fastSetup(c){
+  if(!fastOK||!c||c.fast!==undefined||!c.file||!c.info.samples||!c.info.codec)return;
+  c.fast=null;
+  if(v.videoWidth&&c.info.width&&((v.videoWidth>v.videoHeight)!==(c.info.width>c.info.height)))return;
+  var cfg={codec:c.info.codec,codedWidth:c.info.width,codedHeight:c.info.height,optimizeForLatency:true};
+  if(c.info.desc)cfg.description=c.info.desc;
+  try{
+    VideoDecoder.isConfigSupported(cfg).then(function(r){
+      if(r&&r.supported&&c.fast===null){c.fast={cfg:cfg,dec:null,busy:false,want:null,shown:0,fail:0};cacheNote();}
+    }).catch(function(){});
+  }catch(e){}
+}
+function fastDecoder(c){
+  var st=c.fast;if(st.dec&&st.dec.state==="configured")return st.dec;
+  st.dec=new VideoDecoder({
+    output:function(fr){
+      try{if(cur===c&&dragging){cv.hidden=false;paint(fr,convert);st.shown++;}}catch(e){}
+      try{fr.close();}catch(e){}
+    },
+    error:function(){st.fail++;st.dec=null;}
+  });
+  st.dec.configure(st.cfg);return st.dec;
+}
+async function fastShow(c,f){
+  var st=c.fast;if(!st||st.fail>3)return;
+  if(st.busy){st.want=f;return;}
+  st.busy=true;
+  try{
+    while(f!=null){
+      st.want=null;
+      var s=c.info.samples,i=Math.min(s.size.length-1,Math.max(0,f));
+      var buf=await c.file.slice(s.off[i],s.off[i]+s.size[i]).arrayBuffer();
+      var dec=fastDecoder(c);
+      dec.decode(new EncodedVideoChunk({type:"key",timestamp:Math.round(i*1e6/fpsOf(c)),data:buf}));
+      await dec.flush();
+      f=st.want;
+    }
+  }catch(e){st.fail++;try{if(st.dec)st.dec.close();}catch(e2){}st.dec=null;}
+  st.busy=false;
+}
+function fastClose(c){if(c&&c.fast&&c.fast.dec){try{c.fast.dec.close();}catch(e){}c.fast.dec=null;}}
 function showThumb(f){
   var t=cur&&cur.thumbs;if(!t||!t.cv||!glOk)return false;
   var k0=Math.round(f*(t.n-1)/Math.max(1,t.total-1)),lim=Math.max(2,Math.round(t.n/16));
@@ -632,7 +705,7 @@ window.cortesEstado=function(){
   var t=cur&&cur.thumbs;
   return{lento:slow,miniaturas:t?Array.prototype.reduce.call(t.have,function(x,y){return x+y;},0):0,total:t?t.n:0,
     prontos:clips.filter(function(c){return c.thumbs&&c.thumbs.done;}).length,clips:clips.length,
-    compactados:clips.filter(function(c){return c.thumbs&&c.thumbs.blob&&!c.thumbs.cv;}).length,atualComImagem:!!(t&&t.cv)};
+    direta:!!(cur&&cur.fast),diretaMostrados:cur&&cur.fast?cur.fast.shown:0,diretaFalhas:cur&&cur.fast?cur.fast.fail:0,compactados:clips.filter(function(c){return c.thumbs&&c.thumbs.blob&&!c.thumbs.cv;}).length,atualComImagem:!!(t&&t.cv)};
 };
 
 /* ---------- clips ---------- */
@@ -658,7 +731,7 @@ var pendingFrame=0,SIZES=[["P",130],["M",180],["G",260],["XG",380]],sizeI=Math.m
 function fit(){var w=v.videoWidth||16,h=v.videoHeight||9,bw=$("stage").clientWidth||340;$("stage").style.height=Math.round(Math.min(SIZES[sizeI][1],bw*h/w))+"px";$("sz").textContent="Tamanho "+SIZES[sizeI][0];}
 window.addEventListener("resize",fit);
 function setClip(c,frame){
-  v.pause();var prevClip=cur;cur=c;if(prevClip&&prevClip!==c)compact(prevClip);if(c.thumbs&&!c.thumbs.cv)hydrate(c);inF=outF=null;pendingFrame=frame||0;note("");busy=false;want=null;targetF=null;dragF=null;thumbHold=false;clearTimeout(dragTimer);thumbJob++;
+  v.pause();var prevClip=cur;cur=c;if(prevClip&&prevClip!==c){compact(prevClip);fastClose(prevClip);}if(c.thumbs&&!c.thumbs.cv)hydrate(c);inF=outF=null;pendingFrame=frame||0;note("");busy=false;want=null;targetF=null;dragF=null;thumbHold=false;clearTimeout(dragTimer);thumbJob++;
   $("empty").hidden=true;$("cTog").hidden=false;$("sz").hidden=false;$("meta").textContent=(clips.indexOf(c)+1)+" de "+clips.length+" · "+describe(c);$("fpsRow").hidden=!!c.info.fps;
   if(c.info.primaries){var pr=c.info.primaries.toLowerCase();$("gamut").value=pr.indexOf("cine")>=0?"cine":(pr.indexOf("s-gamut3")>=0?"sg3":$("gamut").value);}
   if(c.info.gamma&&c.info.gamma.toLowerCase().indexOf("s-log3")<0)setConvert(false);
@@ -673,7 +746,7 @@ v.addEventListener("loadedmetadata",function(){
   scrub.max=total(cur)-1;
   ["scrub","prev","play","next","bin","bout"].forEach(function(id){$(id).disabled=false;});
   seekFrame(pendingFrame);if(v.requestVideoFrameCallback)v.requestVideoFrameCallback(loop);
-  if(slow)pump();
+  if(slow){pump();fastSetup(cur);}
 });
 v.addEventListener("loadeddata",function(){draw();ui();});
 v.addEventListener("error",function(){
@@ -712,7 +785,9 @@ function dragTo(e){
   var r=wrap.getBoundingClientRect(),x=e.touches[0].clientX,max=parseInt(scrub.max,10)||0;
   var f=Math.round(Math.min(1,Math.max(0,(x-r.left-14)/Math.max(1,r.width-28)))*max);
   scrub.value=f;dragF=f;clearTimeout(dragTimer);
-  if(slow&&showThumb(f)){thumbHold=true;dragTimer=setTimeout(function(){thumbHold=false;seekFrame(f);},160);}
+  var th=slow&&showThumb(f),fa=slow&&cur&&cur.fast&&cur.fast.fail<=3;
+  if(fa)fastShow(cur,f);
+  if(th||fa){thumbHold=true;if(!(fa&&cur.fast.shown>0))dragTimer=setTimeout(function(){thumbHold=false;seekFrame(f);},160);}
   else{thumbHold=false;seekFrame(f);}
   ui();
 }
