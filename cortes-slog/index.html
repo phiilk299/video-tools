@@ -472,7 +472,7 @@ if(typeof module!=="undefined")module.exports=Core;
 var $=function(id){return document.getElementById(id);};
 var v=$("v"),cv=$("gl"),scrub=$("scrub");
 var clips=[],ghosts=[],cur=null,seq=[],inF=null,outF=null,convert=true,dl=null,nextId=1;
-var VERSION="2026-12-09 23:43",SW_FILE="sw.js";
+var VERSION="2026-12-09 23:48",SW_FILE="sw.js";
 var store={get:function(k,d){try{var x=localStorage.getItem("cortes."+k);return x==null?d:x;}catch(e){return d;}},set:function(k,x){try{localStorage.setItem("cortes."+k,x);}catch(e){}}};
 
 /* ---------- cor (WebGL) ---------- */
@@ -773,7 +773,9 @@ v.addEventListener("loadeddata",function(){draw();ui();});
 v.addEventListener("error",function(){
   if(!cur)return;
   var i=cur.info.video,what=i?" ("+i.codec+" "+i.profileName+", "+i.depth+" bits)":"";
-  note("Este aparelho não consegue reproduzir "+cur.name+what+". Experimenta outro clip ou outro formato de gravação.");
+  var mb=cur.size>=1e9?(Math.round(cur.size/1e8)/10+" GB"):(Math.round(cur.size/1e6)+" MB"),ve=v.error?v.error.code:0;
+  if(cur.info.readErr||!cur.size)note("Não foi possível ler "+cur.name+" (recebido: "+mb+"; erro: "+(cur.info.readErr||"ficheiro vazio")+"). No iPhone isto acontece quando falta espaço para copiar os clips. Abre menos clips de cada vez.");
+  else note("Este aparelho não consegue reproduzir "+cur.name+what+" ["+mb+", erro "+ve+"]. Experimenta outro clip ou outro formato de gravação.");
 });
 $("file").addEventListener("change",async function(ev){
   var files=Array.prototype.slice.call(ev.target.files||[]);ev.target.value="";
@@ -781,7 +783,7 @@ $("file").addEventListener("change",async function(ev){
   for(var i=0;i<files.length;i++){
     var f=files[i],dup=clips.filter(function(c){return c.name===f.name&&c.size===f.size;})[0];
     if(dup){first=first||dup;continue;}
-    var info;try{info=await Core.readInfo(f);}catch(e){info={fps:null,tcStart:null};}
+    var info;try{info=await Core.readInfo(f);}catch(e){info={fps:null,tcStart:null,readErr:String((e&&(e.name||e.message))||"erro")};}
     var c=ghosts.filter(function(g){return g.name===f.name&&g.size===f.size;})[0];
     if(c){ghosts.splice(ghosts.indexOf(c),1);c.file=f;c.url=URL.createObjectURL(f);if(info.fps||!c.info.fps)c.info=info;}
     else c={id:nextId++,file:f,size:f.size,name:f.name,url:URL.createObjectURL(f),info:info};
