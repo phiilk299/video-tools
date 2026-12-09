@@ -137,9 +137,9 @@ header h1{font-size:19px;font-weight:600;margin:0}
 #seq .acts button{min-width:44px;min-height:44px;padding:0}
 #seqEmpty{color:var(--dim);font-size:14px;margin:8px 0 0}
 </style>
-<h2>Sequência <span id="tot" class="mono"></span></h2>
+<div class="row" style="justify-content:space-between;margin-top:22px"><h2 style="margin:0">Sequência <span id="tot" class="mono"></span></h2><button id="clear" hidden style="min-height:36px;font-size:13px">Limpar</button></div>
 <ol id="seq"></ol>
-<p id="seqEmpty">Os planos que juntares aparecem aqui, pela ordem em que vão para a linha de tempo.</p>
+<p id="seqEmpty">Os planos que juntares aparecem aqui, pela ordem em que vão para a linha de tempo. Ficam guardados neste aparelho até os limpares.</p>
 
 <style>
 .seg{display:grid;grid-template-columns:1fr 1fr;border:1px solid var(--line);border-radius:10px;overflow:hidden}
@@ -212,6 +212,9 @@ details li{margin-bottom:4px}
   </div>
   <p class="hint">Só mudam o que vês aqui. Os ficheiros não são alterados, e a cor final faz-se no Resolve.</p>
 </details>
+
+<p class="hint" id="ver" style="margin-top:18px"></p>
+<button id="upd" hidden style="margin-top:8px">Procurar atualização</button>
 
 <script id="core">
 "use strict";
@@ -434,7 +437,8 @@ if(typeof module!=="undefined")module.exports=Core;
 (function(){
 var $=function(id){return document.getElementById(id);};
 var v=$("v"),cv=$("gl"),scrub=$("scrub");
-var clips=[],cur=null,seq=[],inF=null,outF=null,convert=true,dl=null,nextId=1;
+var clips=[],ghosts=[],cur=null,seq=[],inF=null,outF=null,convert=true,dl=null,nextId=1;
+var VERSION="2026-12-09 22:39",SW_FILE="sw.js";
 var store={get:function(k,d){try{var x=localStorage.getItem("cortes."+k);return x==null?d:x;}catch(e){return d;}},set:function(k,x){try{localStorage.setItem("cortes."+k,x);}catch(e){}}};
 
 /* ---------- cor (WebGL) ---------- */
@@ -564,14 +568,17 @@ $("file").addEventListener("change",async function(ev){
   var files=Array.prototype.slice.call(ev.target.files||[]);ev.target.value="";
   var first=null;
   for(var i=0;i<files.length;i++){
-    var f=files[i],dup=clips.filter(function(c){return c.name===f.name&&c.file.size===f.size;})[0];
+    var f=files[i],dup=clips.filter(function(c){return c.name===f.name&&c.size===f.size;})[0];
     if(dup){first=first||dup;continue;}
     var info;try{info=await Core.readInfo(f);}catch(e){info={fps:null,tcStart:null};}
-    var c={id:nextId++,file:f,name:f.name,url:URL.createObjectURL(f),info:info};
+    var c=ghosts.filter(function(g){return g.name===f.name&&g.size===f.size;})[0];
+    if(c){ghosts.splice(ghosts.indexOf(c),1);c.file=f;c.url=URL.createObjectURL(f);if(info.fps||!c.info.fps)c.info=info;}
+    else c={id:nextId++,file:f,size:f.size,name:f.name,url:URL.createObjectURL(f),info:info};
     clips.push(c);first=first||c;
   }
   clips.sort(function(a,b){return a.name<b.name?-1:a.name>b.name?1:0;});
   if(first)setClip(first,0);
+  renderSeq();
 });
 
 /* ---------- comandos ---------- */
@@ -614,7 +621,11 @@ function renderSeq(){
     go.className="go";nm.className="nm";tm.className="tm";
     nm.textContent=(i+1)+". "+s.clip.name;tm.textContent=Core.tc(t0+s.inF,fps)+" a "+Core.tc(t0+s.outF,fps);
     go.appendChild(nm);go.appendChild(tm);
-    go.addEventListener("click",function(){if(cur!==s.clip)setClip(s.clip,s.inF);else{v.pause();seekFrame(s.inF);}});
+    if(!s.clip.file)tm.textContent+=" · clip por abrir";
+    go.addEventListener("click",function(){
+      if(!s.clip.file){say("Para voltares a ver este plano, abre o clip em Abrir clips.",true);return;}
+      if(cur!==s.clip)setClip(s.clip,s.inF);else{v.pause();seekFrame(s.inF);}
+    });
     var acts=document.createElement("div");acts.className="acts";
     [["↑","Mover para cima",function(){if(i>0){seq.splice(i-1,0,seq.splice(i,1)[0]);renderSeq();}}],
      ["↓","Mover para baixo",function(){if(i<seq.length-1){seq.splice(i+1,0,seq.splice(i,1)[0]);renderSeq();}}],
@@ -626,7 +637,29 @@ function renderSeq(){
   $("seqEmpty").hidden=seq.length>0;
   $("tot").textContent=seq.length?"· "+seq.length+(seq.length===1?" plano":" planos")+" · "+Core.tc(totF,f0):"";
   ["save","cpX","cpE"].forEach(function(id){$(id).disabled=seq.length===0;});
+  $("clear").hidden=seq.length===0;
+  store.set("seq",JSON.stringify(seq.map(function(s){
+    var i=s.clip.info;
+    return{n:s.clip.name,z:s.clip.size,a:s.inF,b:s.outF,i:{fps:i.fps,fpsNum:i.fpsNum,fpsDen:i.fpsDen,frames:i.frames||total2(s.clip),width:i.width,height:i.height,tcStart:i.tcStart,tcBase:i.tcBase}};
+  })));
 }
+function restore(){
+  var raw;try{raw=JSON.parse(store.get("seq","[]"));}catch(e){raw=[];}
+  if(!Array.isArray(raw))return;
+  raw.forEach(function(r){
+    if(!r||typeof r.n!=="string"||!(r.b>r.a)||!r.i)return;
+    var g=ghosts.filter(function(x){return x.name===r.n&&x.size===r.z;})[0];
+    if(!g){g={id:nextId++,file:null,url:null,size:r.z,name:r.n,info:r.i};ghosts.push(g);}
+    seq.push({clip:g,inF:r.a,outF:r.b});
+  });
+}
+var clearArmed=0;
+$("clear").addEventListener("click",function(){
+  var b=$("clear");
+  if(Date.now()-clearArmed<4000){seq=[];clearArmed=0;b.textContent="Limpar";renderSeq();return;}
+  clearArmed=Date.now();b.textContent="Toca outra vez para limpar";
+  setTimeout(function(){if(clearArmed&&Date.now()-clearArmed>=3900){clearArmed=0;b.textContent="Limpar";}},4000);
+});
 
 /* ---------- exportar ---------- */
 function cuts(){
@@ -674,8 +707,19 @@ $("cpE").addEventListener("click",function(){if(seq.length)copy(Core.buildEdl(cu
 $("gamut").value=store.get("gamut","cine");
 $("ev").value=store.get("ev","0");$("ev").dispatchEvent(new Event("input"));
 $("pname").value=store.get("name","Seleção");$("folder").value=store.get("folder","");
-glInit();setConvert(true);renderSeq();ui();
-if("serviceWorker" in navigator){navigator.serviceWorker.register("sw.js").catch(function(){});}
+glInit();setConvert(true);restore();renderSeq();ui();
+$("ver").textContent="Versão "+VERSION;
+if(SW_FILE&&"serviceWorker" in navigator){
+  navigator.serviceWorker.register(SW_FILE).then(function(reg){
+    var u=$("upd"),found=false;u.hidden=false;
+    u.addEventListener("click",function(){
+      $("ver").textContent="Versão "+VERSION+" · a procurar";
+      navigator.serviceWorker.addEventListener("controllerchange",function(){found=true;location.reload();});
+      reg.update().then(function(){setTimeout(function(){if(!found)$("ver").textContent="Versão "+VERSION+" · já é a mais recente";},4000);})
+        .catch(function(){$("ver").textContent="Versão "+VERSION+" · sem rede para procurar";});
+    });
+  }).catch(function(){});
+}
 if(window.claude&&typeof window.claude.use==="function"){window.claude.use("downloads").then(function(d){dl=d||null;}).catch(function(){});}
 })();
 </script>
